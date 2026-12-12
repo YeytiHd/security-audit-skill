@@ -296,9 +296,10 @@ function merge(opts) {
   for (const unit of plan.units.filter((u) => u.packet)) {
     // The first --results directory is the review of every unit. A later one is a second pass, of all or some units.
     const [first, ...later] = opts.results.map((dir) => readUnit(dir, unit));
-    // A reply of which every finding is in a file outside the unit is the reply for another unit (or none): not a review.
+    // A reply of which every finding is in a file outside the unit may be the reply for another unit. The findings
+    // are kept (marked outside_unit), and a note tells the reader to check the reply.
     if (!first.error && first.findings.length && first.findings.every((f) => !unit.files.includes(f.file))) {
-      first.error = "every finding is in a file outside the unit (the reply may belong to another unit)";
+      notes.push({ unit: unit.id, text: "every finding of this reply is in a file outside the unit: check that the reply belongs to this unit" });
     }
     if (first.error) { units.failed.push({ id: unit.id, files: unit.files.length, reason: gate.cleanText(first.error, 200) }); continue; }
     units.reviewed.push(unit.id);

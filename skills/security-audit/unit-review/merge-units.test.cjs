@@ -618,11 +618,13 @@ test("a conditional finding keeps holds_if through the merge, the baseline, and 
   assert.ok(out);
 });
 
-test("a reply whose findings are all outside the unit is not a review", () => {
+test("a reply whose findings are all outside the unit keeps them, marked, with a note", () => {
   const repo = repoWith(FILES);
   const { result } = run(repo, { u001: { findings: [finding("src/b.py", 1)] }, u002: { findings: [] }, u003: { findings: [] } });
-  assert.deepEqual(result.summary.units.failed, 1);
-  assert.equal(result.findings.length, 0);
+  assert.equal(result.summary.units.failed, 0);
+  const f = result.findings.find((x) => x.file === "src/b.py");
+  assert.equal(f.outside_unit, true);
+  assert.ok(result.notes.some((n) => n.unit === "u001" && /outside the unit/.test(n.text)));
 });
 
 test("a reviewer cannot take the id of a finding of another file with `previous`", () => {
