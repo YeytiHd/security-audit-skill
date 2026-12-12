@@ -364,3 +364,10 @@ test("the step line lists the steps in their order, separated by ;, with the dep
   const line = render(build({ out: dir })).split("\n").find((l) => l.startsWith("- Steps:"));
   assert.match(line, /second check; cross-unit pass; cross-unit pass, round 2; variant search; dependency check; dependency reachability\./);
 });
+
+test("an unanswered resolution does not replace an earlier unresolved entry", () => {
+  const dir = audit({ passes: [["", { kind: "round1", findings: [], resolutions: [{ id: "O-1", verdict: "unresolved", claim: "c", decides: "a fact" }], missing: [] }],
+    ["r2", { kind: "round2", findings: [], resolutions: [{ id: "O-1", verdict: "unanswered", claim: "c" }], missing: [] }]] });
+  const r = build({ out: dir });
+  assert.ok(r.open.some((o) => o.id === "O-1"));
+});

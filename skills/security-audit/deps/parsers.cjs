@@ -106,4 +106,20 @@ function importName(ecosystem, name) {
   return map[String(name).toLowerCase()] || String(name).replace(/-/g, "_");
 }
 
-module.exports = { IMPORT_NAMES, PARSERS, importName, parserKind };
+const crypto = require("crypto");
+
+// A version of a lockfile names a directory and goes into a URL: it has no path separator, and no segment of a name is `..`.
+const SAFE_VERSION = /^[A-Za-z0-9][A-Za-z0-9._+~-]*$/;
+const unsafePackage = (p) => !SAFE_VERSION.test(String(p.version)) || String(p.name).split(/[/\\:]/).some((part) => part === ".." || part === ".");
+
+/**
+ * The directory of an unpacked package version: <ecosystem>-<name>-<version>. A name with a character outside
+ * [A-Za-z0-9._-] gets a short hash of the real name, so that `a/b` and `a_b` are two directories.
+ */
+function unpackDirName(ecosystem, name, version) {
+  const safe = String(name).replace(/[^A-Za-z0-9._-]+/g, "_");
+  const tag = safe === String(name) ? "" : `~${crypto.createHash("sha256").update(String(name)).digest("hex").slice(0, 8)}`;
+  return `${ecosystem}-${safe}${tag}-${version}`;
+}
+
+module.exports = { IMPORT_NAMES, PARSERS, SAFE_VERSION, importName, parserKind, unpackDirName, unsafePackage };

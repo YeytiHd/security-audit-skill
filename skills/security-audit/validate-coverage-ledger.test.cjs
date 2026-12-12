@@ -1062,3 +1062,15 @@ test("cross checks: block names, paths in the checkout, parent ownership, and fi
   assert.ok(errors.some((e) => /parent owns this unit/.test(e)));
   assert.ok(errors.some((e) => /a\/two/.test(e)));
 });
+
+test("block names must match a whole heading or bold text, not a prefix", () => {
+  const fs2 = require("node:fs"), os2 = require("node:os"), path2 = require("node:path");
+  const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), "blk-"));
+  fs2.writeFileSync(path2.join(dir, "A.md"), "## Injection attacks (extra)\n\n**Path traversal**\n");
+  const v = require("./validate-coverage-ledger.cjs");
+  const msgs = (b) => v.crossChecks([{ ordinary_attack_class_block: `A.md#${b}` }], { skill: dir, repo: null, findings: null, parent: null });
+  assert.equal(msgs("Injection attacks").length, 0);
+  assert.equal(msgs("Path traversal").length, 0);
+  assert.equal(msgs("Injection").length, 1);
+  assert.equal(msgs("Path").length, 1);
+});

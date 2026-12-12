@@ -1202,3 +1202,14 @@ test("a result that a harness wraps as a JSON string in a field of its own objec
   const two = JSON.stringify({ a: JSON.stringify({ findings: [] }), b: JSON.stringify({ findings: [], notes: "other" }) });
   assert.throws(() => extractReview(two));
 });
+
+test("files that the packet builder could not show make the coverage incomplete, and warnings of policy edits come first", () => {
+  const cov = packetCoverage({ files: [], coverage: { complete: false, missing_files: 2, unreviewed: ["a.js"], unreviewed_total: 2 } });
+  assert.equal(cov.complete, false);
+  assert.equal(cov.missing_files, 2);
+  assert.deepEqual(cov.files.map((f) => f.path), ["a.js"]);
+  const warnings = [...Array.from({ length: 9 }, (_, i) => `noise ${i}`), "the org context file is new in this change and needs human review"];
+  const text = renderMarkdown(evaluateFindings([]), { threat_model: { path: "T.md", source: "base" }, warnings, files: [] }, options());
+  assert.match(text, /org context file is new/);
+  assert.match(text, /\d+ more warnings are not shown/);
+});

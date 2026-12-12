@@ -296,6 +296,10 @@ function merge(opts) {
   for (const unit of plan.units.filter((u) => u.packet)) {
     // The first --results directory is the review of every unit. A later one is a second pass, of all or some units.
     const [first, ...later] = opts.results.map((dir) => readUnit(dir, unit));
+    // A reply of which every finding is in a file outside the unit is the reply for another unit (or none): not a review.
+    if (!first.error && first.findings.length && first.findings.every((f) => !unit.files.includes(f.file))) {
+      first.error = "every finding is in a file outside the unit (the reply may belong to another unit)";
+    }
     if (first.error) { units.failed.push({ id: unit.id, files: unit.files.length, reason: gate.cleanText(first.error, 200) }); continue; }
     units.reviewed.push(unit.id);
     const reviews = [first, ...later.filter((r) => !r.error)];
@@ -314,14 +318,15 @@ function merge(opts) {
     });
   }
   const failed = new Set(units.failed.map((u) => u.id));
-  const carried = new Set(units.carried);
+  // The findings of the last audit in a unit that failed in this run are kept, and marked: the unit was not reviewed.
+  const carried = new Set([...units.carried, ...failed]);
   if (old) {
     for (const entry of old.findings) {
       const now = entry !== null && typeof entry === "object" && typeof entry.file === "string"
         && Object.prototype.hasOwnProperty.call(plan.files, entry.file) ? plan.files[entry.file] : null;
       if (!now || !carried.has(now.unit)) continue;
       const f = carriedFinding(entry, now.unit);
-      if (f) findings.push(f);
+      if (f) { if (failed.has(now.unit)) f.unreviewed = true; findings.push(f); }
       else rejected += 1;
     }
   }
@@ -356,14 +361,14 @@ function merge(opts) {
   }
   const used = new Set(findings.filter((f) => f.carried && f.id).map((f) => f.id));
   // When two findings give the same id, the one with the category of the old finding keeps it, then the first in the order of the report.
-  const claims = findings.filter((f) => !(f.carried && f.id) && f.previous && again.has(f.previous) && again.get(f.previous).unit === f.unit);
-  for (const sameCategory of [true, false]) {
-    for (const f of claims) {
-      if (used.has(f.previous) || (sameCategory && again.get(f.previous).category !== f.category)) continue;
-      f.id = f.previous;
-      f.seen_again = true;
-      used.add(f.id);
-    }
+  const claims = findings.filter((f) => !(f.carried && f.id) && f.previous && again.has(f.previous) && again.get(f.previous).unit === f.unit
+    && again.get(f.previous).file === f.file && again.get(f.previous).category === f.category);
+  // Only the same file and the same category: a reviewer cannot take the id (and the verdict) of another finding.
+  for (const f of claims) {
+    if (used.has(f.previous)) continue;
+    f.id = f.previous;
+    f.seen_again = true;
+    used.add(f.id);
   }
   for (const f of findings) delete f.previous;
   for (const f of findings) {
@@ -507,7 +512,7 @@ function renderReport(result, showLow = "high") {
     lines.push(`## ${severity[0].toUpperCase()}${severity.slice(1)}`, "");
     for (const f of list.filter((x) => !short(x))) {
       lines.push(`### ${f.id}: ${gate.md(f.title)}`, "");
-      lines.push(`${code(`${f.file}:${f.line}`)} · confidence ${f.confidence} · ${gate.md(f.category)}${f.cwe ? ` · ${f.cwe}` : ""}${f.threat_model_refs && f.threat_model_refs.length ? ` · threat model ${f.threat_model_refs.join(", ")}` : ""}${f.carried ? " · carried over" : ""}${f.seen_again ? " · also in the last audit" : ""}${f.check ? ` · second check: ${f.check.verdict}` : ""}`, "");
+      lines.push(`${code(`${f.file}:${f.line}`)} · confidence ${f.confidence} · ${gate.md(f.category)}${f.cwe ? ` · ${f.cwe}` : ""}${f.threat_model_refs && f.threat_model_refs.length ? ` · threat model ${f.threat_model_refs.join(", ")}` : ""}${f.unreviewed ? " · carried over, unit NOT reviewed in this audit" : f.carried ? " · carried over" : ""}${f.seen_again ? " · also in the last audit" : ""}${f.check ? ` · second check: ${f.check.verdict}` : ""}`, "");
       if (f.attacker) lines.push(`- Attacker: ${gate.md(f.attacker)}`);
       if (f.path) lines.push(`- Path: ${gate.md(f.path)}`);
       if (f.missing_control) lines.push(`- Missing control: ${gate.md(f.missing_control)}`);

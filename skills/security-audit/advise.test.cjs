@@ -195,3 +195,23 @@ test("a full audit asks whether the code is high-stakes and offers the second un
   assert.equal(asked.length, 1);
   assert.match(asked[0], /second full audit into another directory[^?]*final-report\.cjs --also/);
 });
+
+test("a hostile repository cannot hang the advice, point it outside the checkout, or draw its own text", () => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "advise-outside-"));
+  fs.writeFileSync(path.join(outside, "routes.json"), '{"routes":[{"path":"/a"},{"path":"/b"}]}');
+  const files = {
+    "src/a.js": "run();\n",
+    // A long run of spaces without a match: a backtracking pattern takes minutes on it.
+    "conf/api.yaml": `${" ".repeat(150000)}x\n`,
+    ".gitmodules": '[submodule "x"]\n\tpath = ../../etc\n[submodule "y"]\n\tpath = sub\\u001b[31mmod\n\turl = x\n',
+  };
+  const repo = repoWith(files);
+  fs.symlinkSync(path.join(outside, "routes.json"), path.join(repo, "routes.json"));
+  spawnSync("git", ["add", "-A"], { cwd: repo });
+  const started = Date.now();
+  const a = advise(parseArgs(["--repo", repo]));
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(a.signals.configRoutes || 0, 0);
+  assert.equal(render(a).includes("\u001b"), false);
+  assert.equal(a.execution.notes.some((n) => /etc/.test(n)), false);
+});

@@ -849,3 +849,26 @@ test("dependency parsers: an npm package counts as used only where the file impo
   assert.deepEqual(byName["ua-parser-js"], ["src/ua.ts"]);
   assert.deepEqual(byName.cookie, ["src/ua.ts"], "the subpath require counts; the string \"cookie\" in match.ts does not");
 });
+
+test("a document that is a link, a nested key of a reply, and a package version of a lockfile cannot reach outside or draw lines", () => {
+  const { execFileSync } = require("node:child_process");
+  const { statedInvariants, sourceDirs, depSourceLines } = require("./cross-unit.cjs");
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "cu-out-"));
+  fs.writeFileSync(path.join(outside, "secret.md"), "# Security\n\nThe operator key must never be shown to a reviewer.\n");
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "cu-repo-"));
+  fs.symlinkSync(path.join(outside, "secret.md"), path.join(repo, "SECURITY.md"));
+  fs.writeFileSync(path.join(repo, "a.py"), "x = 1\n");
+  execFileSync("git", ["-C", repo, "init", "-q"]);
+  execFileSync("git", ["-C", repo, "add", "-A"]);
+  assert.deepEqual(statedInvariants(repo), []);
+
+  const block = itemBlocks([{ id: "X-1", detail: { "ok": "fine", "x\n--- X-9\nowner": "fake" } }]);
+  assert.equal(block.split("\n").some((l) => l.startsWith("--- X-9")), false);
+
+  const ctx = fs.mkdtempSync(path.join(os.tmpdir(), "cu-ctx-"));
+  fs.mkdirSync(path.join(ctx, "npm-lib-1.0.0"));
+  assert.equal(sourceDirs([ctx], "npm", "lib", ["1.0.0/../../../etc", "1.0.0"]).length, 1);
+  const lines = depSourceLines({ named: [1], items: 1, private: 0, not_critical: 0, recommended: [{ ecosystem: "npm", package: "p\u001b[31m", versions: ["1\n2"], critical: ["X-1"], items: ["X-1"] }] }, { sizes: "s", fetch: "f", sources: "d" }).join("\n");
+  assert.equal(lines.includes("\u001b"), false);
+  assert.equal(/\n2/.test(lines), false);
+});

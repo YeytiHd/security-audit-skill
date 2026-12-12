@@ -115,6 +115,38 @@ function parseArgs(argv) {
   return opts;
 }
 
+/** JSON with comments (`//`, `/* *\/`) and trailing commas, as opencode reads it, as plain JSON. Strings are left alone. */
+function stripJsonc(text) {
+  // Pass 1 removes the comments, pass 2 the commas before a closing bracket. Both leave the strings alone.
+  const walk = (input, onChar) => {
+    let out = "";
+    for (let i = 0; i < input.length; i += 1) {
+      if (input[i] === '"') {
+        let j = i + 1;
+        while (j < input.length && input[j] !== '"') j += input[j] === "\\" ? 2 : 1;
+        out += input.slice(i, j + 1);
+        i = j;
+      } else {
+        const [chunk, next] = onChar(input, i);
+        out += chunk;
+        i = next;
+      }
+    }
+    return out;
+  };
+  const noComments = walk(text, (t, i) => {
+    if (t[i] === "/" && t[i + 1] === "/") { while (i < t.length && t[i] !== "\n") i += 1; return ["\n", i]; }
+    if (t[i] === "/" && t[i + 1] === "*") { const end = t.indexOf("*/", i + 2); return ["", end < 0 ? t.length : end + 1]; }
+    return [t[i], i];
+  });
+  return walk(noComments, (t, i) => {
+    if (t[i] !== ",") return [t[i], i];
+    let j = i + 1;
+    while (j < t.length && /\s/.test(t[j])) j += 1;
+    return [t[j] === "}" || t[j] === "]" ? "" : ",", i];
+  });
+}
+
 /** The MCP servers of the user's opencode configuration, by name and type. Only the names and types are read. */
 function mcpServers() {
   const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
@@ -123,7 +155,10 @@ function mcpServers() {
     const file = path.join(base, "opencode", name);
     if (!fs.existsSync(file)) continue;
     let config;
-    try { config = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\s*\/\/.*$/gm, "")); } catch { continue; }
+    // A configuration that exists and cannot be read would leave the operator's MCP servers on for the agents.
+    try { config = JSON.parse(stripJsonc(fs.readFileSync(file, "utf8"))); } catch (error) {
+      throw new Error(`cannot read the opencode configuration ${file} (${error.message}): the MCP servers in it cannot be switched off for the agents`);
+    }
     for (const [server, value] of Object.entries((config && config.mcp) || {})) servers[server] = value && value.type === "local" ? "local" : "remote";
   }
   return servers;
@@ -255,7 +290,8 @@ const HARNESSES = {
   command: {
     tested: false,
     start: (opts, prompt, work) => {
-      const promptFile = path.join(work, `prompt-${process.pid}-${Date.now()}.txt`);
+      // One directory for each agent: two agents that start in the same millisecond must not share a prompt file.
+      const promptFile = path.join(fs.mkdtempSync(path.join(work, "prompt-")), "prompt.txt");
       fs.writeFileSync(promptFile, prompt);
       const line = opts.command.replace(/\{prompt_file\}/g, shellQuote(promptFile)).replace(/\{prompt\}/g, shellQuote(prompt))
         .replace(/\{model\}/g, shellQuote(opts.model || "")).replace(/\{effort\}/g, shellQuote(effortOf(opts))).replace(/\{workdir\}/g, shellQuote(work));
@@ -459,4 +495,4 @@ async function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { AGENT, EXIT, HARNESSES, READ_TOOLS, agentConfig, firstErrorLine, forbidden, invalidReply, opencodeArgs, parseArgs, promptFor };
+module.exports = { stripJsonc, AGENT, EXIT, HARNESSES, READ_TOOLS, agentConfig, firstErrorLine, forbidden, invalidReply, opencodeArgs, parseArgs, promptFor };

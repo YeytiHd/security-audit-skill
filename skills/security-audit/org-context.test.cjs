@@ -158,3 +158,11 @@ test("each cross-unit prompt gets the topics that the words of its items select"
   assert.ok(text.indexOf("## Organisation context") < text.indexOf("\n=== CROSS-UNIT DATA ===\n"));
   assert.doesNotMatch(run([]), /Organisation context/);
 });
+
+test("the context file of the repository is not read through a link, also not through a linked directory", () => {
+  const outside = temp("org-outside-");
+  fs.writeFileSync(path.join(outside, "context.md"), "## Secret\nSignals: secret\nTOP SECRET\n");
+  const repo = temp("org-link-");
+  fs.symlinkSync(outside, path.join(repo, ".security-audit"));
+  assert.equal(readContext(repo, null), null);
+});

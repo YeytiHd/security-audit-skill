@@ -56,6 +56,9 @@ security-diff-review:
   script:
     - *get-skill
     - git fetch --quiet origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+    # The merge request controls the checkout. A file of the repository with the name of an output file would be
+    # taken as the output of this job, and the comment job would post it as the bot comment.
+    - rm -f review-comment.md review-result.json review-meta.json review-packet.md review-output.txt review-check.md review-verdicts.txt gl-code-quality-report.json
     # The builder takes the base of the merge request from the CI variables. The baseline comes from the default
     # branch, never from the merge request, and it stays outside the artifacts of this job. If your GitLab does not
     # accept the job token for this request, use a masked token with the `read_api` scope. Without the file the

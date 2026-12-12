@@ -40,6 +40,21 @@ function parseContext(text) {
 }
 
 /**
+ * The text of a regular file of the repository, or null. A path that goes through a link (also a link in a directory
+ * of the path) to a place outside the repository is not read: the repository is not trusted, and a link could name a
+ * key or another file of the operator.
+ */
+function readRepoText(repo, rel) {
+  try {
+    const root = fs.realpathSync(repo);
+    const real = fs.realpathSync(path.join(repo, rel));
+    if (real !== root && !real.startsWith(root + path.sep)) return null;
+    if (fs.lstatSync(path.join(repo, rel)).isSymbolicLink() || !fs.lstatSync(real).isFile()) return null;
+    return fs.readFileSync(real, "utf8");
+  } catch (_) { return null; }
+}
+
+/**
  * The context file of a run, or null: the file of `explicit` (an error when it cannot be read), else REPO_FILE in
  * `repo` when it is a file there. Returns { source, text, sha256, topics, skipped }; `source` is the name that a packet shows.
  */
@@ -50,9 +65,8 @@ function readContext(repo, explicit) {
     try { text = fs.readFileSync(explicit, "utf8"); } catch (error) { throw new Error(`cannot read --org-context ${explicit} (${error.code || error.message})`); }
     source = path.basename(explicit);
   } else {
-    const file = repo ? path.join(repo, REPO_FILE) : null;
-    if (!file || !fs.existsSync(file) || !fs.lstatSync(file).isFile()) return null;
-    text = fs.readFileSync(file, "utf8");
+    text = repo ? readRepoText(repo, REPO_FILE) : null;
+    if (text === null) return null;
     source = REPO_FILE;
   }
   return fromText(source, text);
@@ -94,4 +108,4 @@ function contextSection(files, context, target = "unit") {
   return { text, chosen: topics.map((t) => t.name) };
 }
 
-module.exports = { ORG_LIMITS, REPO_FILE, contextSection, fromText, parseContext, readContext };
+module.exports = { ORG_LIMITS, REPO_FILE, contextSection, fromText, parseContext, readContext, readRepoText };

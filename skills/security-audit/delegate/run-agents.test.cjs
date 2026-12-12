@@ -4,7 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 
-const { AGENT, HARNESSES, agentConfig, forbidden, opencodeArgs, parseArgs, promptFor } = require("./run-agents.cjs");
+const { stripJsonc, AGENT, HARNESSES, agentConfig, forbidden, opencodeArgs, parseArgs, promptFor } = require("./run-agents.cjs");
 const replyOf = (f, run) => HARNESSES.opencode.reply(f, undefined, run);
 const gate = require("../diff-review/gate.cjs");
 
@@ -245,4 +245,29 @@ test("OpenCode 2.x reaches the standalone reviewer when the catalog cannot resol
   const result = run("openai/gpt-6.2-sol#medium", "standalone");
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stderr, /self-test: passed.*read=completed/);
+});
+
+test("the command harness gives each agent its own prompt file, even in the same millisecond", () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "run-agents-work-"));
+  const opts = { command: "cat {prompt_file}", model: "m", effort: null };
+  const realNow = Date.now;
+  Date.now = () => 1;
+  try {
+    const files = ["one", "two"].map((text) => HARNESSES.command.start(opts, text, work).args[1].match(/'([^']+prompt\.txt)'/)[1]);
+    assert.notEqual(files[0], files[1]);
+    assert.deepEqual(files.map((f) => fs.readFileSync(f, "utf8")), ["one", "two"]);
+  } finally { Date.now = realNow; fs.rmSync(work, { recursive: true, force: true }); }
+});
+
+test("stripJsonc reads comments and trailing commas, and leaves strings alone; an unreadable opencode config stops the run", () => {
+  const text = '{\n // line\n "mcp": { "a": { "type": "local", "command": ["x//y"], /* block */ }, },\n}';
+  assert.deepEqual(JSON.parse(stripJsonc(text)), { mcp: { a: { type: "local", command: ["x//y"] } } });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "run-agents-cfg-"));
+  fs.mkdirSync(path.join(home, "opencode"));
+  fs.writeFileSync(path.join(home, "opencode", "opencode.json"), "{ not json");
+  const old = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = home;
+  try {
+    assert.throws(() => agentConfig({ repo: "/r", packets: "/p", read: [], deny: [], write: [] }), /cannot read the opencode configuration/);
+  } finally { if (old === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = old; fs.rmSync(home, { recursive: true, force: true }); }
 });

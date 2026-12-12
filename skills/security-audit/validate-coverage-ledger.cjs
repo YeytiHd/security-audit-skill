@@ -890,7 +890,11 @@ function crossChecks(ledger, opts) {
     if (!text || !name) return false;
     return text.split("\n").some((line) => {
       const t = line.trim();
-      return (/^#{1,6} /.test(t) && t.replace(/^#+ /, "").startsWith(name)) || t.startsWith(`**${name}**`) || t.startsWith(`- **${name}`) || t.includes(`**${name}**`);
+      // The name must be the whole heading or the whole bold text (a trailing parenthetical is allowed), not a prefix.
+      const same = (text) => text.replace(/\s*\([^()]*\)\s*$/, "").trim() === name;
+      if (/^#{1,6} /.test(t)) return same(t.replace(/^#+ /, ""));
+      for (const m of t.matchAll(/\*\*([^*]+)\*\*/g)) if (same(m[1])) return true;
+      return false;
     });
   };
   const exists = (rel) => {
@@ -917,8 +921,9 @@ function crossChecks(ledger, opts) {
   });
   if (opts.findings) {
     let records = [];
-    try { records = JSON.parse(fs.readFileSync(opts.findings, "utf8")); } catch { errors.push(`--findings: cannot read ${safeQuote(opts.findings)}`); }
-    const inFindings = new Set((Array.isArray(records) ? records : []).map((r) => r && r.fingerprint).filter(Boolean));
+    try { records = JSON.parse(readFileWithinLimit(opts.findings)); } catch { errors.push(`--findings: cannot read ${safeQuote(opts.findings)}`); }
+    if (!Array.isArray(records)) { errors.push("--findings: the root must be an array"); records = []; }
+    const inFindings = new Set(records.map((r) => r && r.fingerprint).filter((fp) => typeof fp === "string" && fp.length > 0 && fp.length <= 200));
     for (const fp of live) if (!inFindings.has(fp)) errors.push(`fingerprint ${safeQuote(fp)} of a candidate unit has no record in findings.json`);
     for (const fp of inFindings) if (!any.has(fp)) errors.push(`fingerprint ${safeQuote(fp)} of findings.json is in no unit or archived attempt of the ledger`);
   }

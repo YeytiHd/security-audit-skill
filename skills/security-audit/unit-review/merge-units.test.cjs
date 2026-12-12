@@ -617,3 +617,32 @@ test("a conditional finding keeps holds_if through the merge, the baseline, and 
   assert.match(prompt, /"holds_if": "the gateway forwards the client header unchanged"/);
   assert.ok(out);
 });
+
+test("a reply whose findings are all outside the unit is not a review", () => {
+  const repo = repoWith(FILES);
+  const { result } = run(repo, { u001: { findings: [finding("src/b.py", 1)] }, u002: { findings: [] }, u003: { findings: [] } });
+  assert.deepEqual(result.summary.units.failed, 1);
+  assert.equal(result.findings.length, 0);
+});
+
+test("a reviewer cannot take the id of a finding of another file with `previous`", () => {
+  const repo = repoWith(FILES);
+  const first = run(repo, { u001: { findings: [finding("src/a.py", 1)] }, u002: { findings: [] }, u003: { findings: [] } });
+  const baselineFile = path.join(first.out, "baseline.json");
+  fs.writeFileSync(baselineFile, JSON.stringify(first.baseline));
+  const oldId = first.result.findings[0].id;
+  const second = run(repo, { u001: { findings: [] }, u002: { findings: [finding("src/b.py", 1, { previous: oldId })] }, u003: { findings: [] } },
+    { planArgs: ["--baseline", baselineFile], opts: { baseline: baselineFile } });
+  assert.notEqual(second.result.findings.find((f) => f.file === "src/b.py").id, oldId);
+});
+
+test("findings of a unit that failed in an incremental audit are kept and marked unreviewed", () => {
+  const repo = repoWith(FILES);
+  const first = run(repo, { u001: { findings: [finding("src/a.py", 1)] }, u002: { findings: [] }, u003: { findings: [] } });
+  const baselineFile = path.join(first.out, "baseline.json");
+  fs.writeFileSync(baselineFile, JSON.stringify(first.baseline));
+  const second = run(repo, { u002: { findings: [] }, u003: { findings: [] } }, { planArgs: ["--baseline", baselineFile], opts: { baseline: baselineFile } });
+  const a = second.result.findings.find((f) => f.file === "src/a.py");
+  assert.ok(a, "finding of the failed unit is kept");
+  assert.equal(a.unreviewed, true);
+});

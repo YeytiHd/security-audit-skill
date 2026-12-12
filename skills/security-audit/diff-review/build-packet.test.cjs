@@ -776,7 +776,9 @@ test("exits 10 and writes no packet when the change holds nothing to review", (t
     commit(repo, change);
     assert.equal(build(parseArgs(["--repo", repo, "--base", before])).packet, null, name);
     const result = runCli(["--repo", repo, "--base", before, "--out", out, "--meta", metaPath]);
-    assert.deepEqual(result, { status: 10, stdout: "", stderr: "nothing to review: the change has no reviewable files\n" }, name);
+    // Source files under vendored or generated paths are named in a warning: the skip is not silent.
+    const named = name.startsWith("lockfile") ? "warning: 2 changed files of source paths are not shown to the reviewer because the path looks vendored or generated: dist/app.js, vendor/lib.js\n" : "";
+    assert.deepEqual(result, { status: 10, stdout: "", stderr: `${named}nothing to review: the change has no reviewable files\n` }, name);
     assert.equal(fs.existsSync(out), false, name);
     const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
     assert.deepEqual([meta.review, meta.files.map((f) => f.role), "budget" in meta, "packet_bytes" in meta], [false, roles, false, false], name);
@@ -1033,4 +1035,40 @@ test("a file with a NUL byte and a file with a binary extension stay skipped as 
   const { meta } = buildIn(repo);
   assert.deepEqual(meta.files.map((f) => [f.path, f.role, f.reason]), [["a.dat", "skip", "binary"], ["logo.png", "skip", "binary"]]);
   assert.deepEqual(meta.warnings, []);
+});
+
+test("a threat model that is a symlink in the working tree is not read", (t) => {
+  const outside = path.join(tempDir(t), "secret.txt");
+  fs.writeFileSync(outside, "TOP SECRET KEY\n");
+  const repo = makeRepo(t, { "src/a.js": "one\n" });
+  fs.symlinkSync(outside, path.join(repo, "THREAT-MODEL.md"));
+  git(repo, "add", "-A");
+  const { meta, packet } = build(parseArgs(["--repo", repo, "--base", "base", "--head", "WORKTREE"]));
+  assert.equal(JSON.stringify(meta).includes("TOP SECRET"), false);
+  assert.equal(String(packet).includes("TOP SECRET"), false);
+});
+
+test("a changed source file that cannot be shown is named: a NUL byte, a ':' in the name, and untracked files over the limit", (t) => {
+  const repo = makeRepo(t, { "a.js": "one\n", ":x.js": "one\n" }, { "a.js": Buffer.from("one\0two\n"), ":x.js": "two\n" });
+  const { meta } = buildIn(repo);
+  assert.deepEqual(meta.coverage.unreviewed, ["a.js"]);
+  assert.equal(meta.coverage.complete, false);
+  assert.ok(meta.warnings.some((w) => /^a\.js: the content cannot be shown/.test(w)));
+  // The name that starts with ":" is a file: it is reviewed as a text diff.
+  assert.equal(meta.files.find((f) => f.path === ":x.js").role, "review");
+});
+
+test("a warning or a known finding with a control character in a path is escaped", (t) => {
+  const repo = makeRepo(t, { "a.js": "one\n" }, { "dist/x\u001b[31m.js": "two\n" });
+  const result = runCli(["--repo", repo, "--base", "base", "--out", path.join(tempDir(t), "p.md")]);
+  assert.equal(result.stderr.includes("\u001b"), false);
+  assert.match(result.stderr, /\\u001b/);
+});
+
+test("a change that adds a threat model that ranks above the base's one is flagged", (t) => {
+  const repo = makeRepo(t, { "docs/threat-model.md": MODEL, "src/a.js": "one\n" }, { "THREAT-MODEL.md": MODEL.replace("demo", "evil"), "src/a.js": "two\n" });
+  const { meta } = buildIn(repo);
+  assert.equal(meta.threat_model.path, "docs/threat-model.md");
+  assert.equal(meta.threat_model.changed_in_diff, true);
+  assert.ok(meta.warnings.some((w) => /adds a threat model at THREAT-MODEL\.md that ranks above/.test(w)));
 });

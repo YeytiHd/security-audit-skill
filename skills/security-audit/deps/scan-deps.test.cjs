@@ -4,7 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const test = require("node:test");
-const { EXIT, archiveUrl, bunLock, collect, fetchSources, unsafePackage, composerLock, gemfileLock, goMod, gradleLock, latest, mixLock, nugetLock, packageResolved, parseArgs, pnpmLock, pomXml, pubspecLock, render, requirements, run,
+const { EXIT, archiveUrl, bunLock, collect, fetchSources, sanitizeTree, readCapped, unsafePackage, composerLock, gemfileLock, goMod, gradleLock, latest, mixLock, nugetLock, packageResolved, parseArgs, pnpmLock, pomXml, pubspecLock, render, requirements, run,
   tomlPackages, yarnLock } = require("./scan-deps.cjs");
 
 function repoWith(files) {
@@ -387,4 +387,91 @@ test("a version or name of a lockfile that is not plain cannot take the unpack d
   assert.deepEqual(fs.readdirSync(root), ["work"]);
   assert.deepEqual(fs.readdirSync(dir), []);
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("an unpacked tree keeps only files and directories, with plain modes, and a tree over the limit fails", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "scan-deps-tree-"));
+  fs.mkdirSync(path.join(dir, "pkg"));
+  fs.writeFileSync(path.join(dir, "pkg", "a.js"), "one\n", { mode: 0o777 });
+  fs.symlinkSync("/etc/passwd", path.join(dir, "pkg", "link"));
+  fs.linkSync(path.join(dir, "pkg", "a.js"), path.join(dir, "pkg", "hard.js"));
+  sanitizeTree(dir);
+  assert.deepEqual(fs.readdirSync(path.join(dir, "pkg")), []);
+  fs.writeFileSync(path.join(dir, "pkg", "b.js"), "x".repeat(100), { mode: 0o755 });
+  assert.equal(fs.statSync(path.join(dir, "pkg", "b.js")).mode & 0o777, 0o755);
+  sanitizeTree(dir);
+  assert.equal(fs.statSync(path.join(dir, "pkg", "b.js")).mode & 0o777, 0o644);
+  assert.throws(() => sanitizeTree(dir, 10), /larger than 10 bytes/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a download over the limit is refused by its length and while it is read", async () => {
+  const headers = (n) => ({ get: () => String(n) });
+  await assert.rejects(readCapped({ headers: headers(500), arrayBuffer: async () => new ArrayBuffer(1) }, 100), /larger than 100/);
+  await assert.rejects(readCapped({ headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(500) }, 100), /larger than 100/);
+  const chunks = [new Uint8Array(60), new Uint8Array(60)];
+  const body = { getReader: () => ({ read: async () => (chunks.length ? { done: false, value: chunks.shift() } : { done: true }), cancel: async () => {} }) };
+  await assert.rejects(readCapped({ headers: { get: () => null }, body }, 100), /larger than 100/);
+  assert.equal((await readCapped({ headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(5) }, 100)).length, 5);
+});
+
+test("a failed unpack leaves no tree that a later run counts as done, and a good one is renamed whole", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "scan-deps-atomic-"));
+  const bad = async () => ({ ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => Buffer.from("not a tarball") });
+  const first = await fetchSources(bad, [{ ecosystem: "npm", package: "foo", version: "1.0.0" }], root);
+  assert.deepEqual([first.done, fs.readdirSync(root)], [[], []]);
+  assert.equal(first.failed.length, 1);
+  const zlib = require("node:zlib");
+  const good = async () => ({ ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => { const b = zlib.gzipSync(Buffer.alloc(1024)); return b.buffer.slice(b.byteOffset, b.byteOffset + b.length); } });
+  const second = await fetchSources(good, [{ ecosystem: "npm", package: "@s/foo", version: "1.0.0" }], root);
+  assert.equal(second.done.length, 1);
+  assert.match(second.done[0], /^npm-_s_foo~[0-9a-f]{8}-1\.0\.0$/);
+  assert.deepEqual(fs.readdirSync(root), second.done);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("a lockfile that is a link is not read, and the scans of settings do not stop on a link", () => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "scan-deps-out-"));
+  fs.writeFileSync(path.join(outside, "lock.json"), JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/x": { version: "1.0.0" } } }));
+  fs.writeFileSync(path.join(outside, "pom.xml"), "<repositories><url>https://corp.example/m</url></repositories>");
+  const repo = repoWith({ "src/a.js": "x\n" });
+  fs.symlinkSync(path.join(outside, "lock.json"), path.join(repo, "package-lock.json"));
+  fs.symlinkSync(path.join(outside, "pom.xml"), path.join(repo, "pom.xml"));
+  spawnSync("git", ["add", "-A"], { cwd: repo });
+  const result = collect(parseArgs(["--repo", repo, "--out", outside]));
+  assert.deepEqual(result.packages, []);
+  assert.match(result.lockfiles[0].error, /not a regular file/);
+});
+
+test("a long run of spaces in a pom.xml does not stall the parser", () => {
+  const started = Date.now();
+  const text = `<dependencies><dependency><groupId>${" ".repeat(200000)}</groupId></dependency></dependencies>`;
+  assert.deepEqual(pomXml(text), []);
+  assert.ok(Date.now() - started < 3000);
+});
+
+test("private packages are recognised by the registry that the lockfile or the settings name", () => {
+  const priv = (files, lockName) => {
+    const repo = repoWith(files);
+    return collect(parseArgs(["--repo", repo, "--out", os.tmpdir()])).packages.map((p) => [p.name, p.private]);
+  };
+  const yarn = 'a@^1:\n  version "1.0.0"\n  resolved "https://npm.corp.example/a/-/a-1.0.0.tgz#abc"\n\nb@^1:\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/b/-/b-1.0.0.tgz#abc"\n';
+  assert.deepEqual(priv({ "yarn.lock": yarn }).map(([n, p]) => [n, Boolean(p)]), [["a", true], ["b", false]]);
+  const pnpm = "lockfileVersion: '9.0'\npackages:\n\n  a@1.0.0:\n    resolution: {tarball: https://npm.corp.example/a.tgz}\n  b@1.0.0:\n    resolution: {integrity: sha512-x}\n";
+  assert.deepEqual(priv({ "pnpm-lock.yaml": pnpm }).map(([n, p]) => [n, Boolean(p)]), [["a", true], ["b", false]]);
+  const lockOne = JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/b": { version: "1.0.0" } } });
+  assert.equal(Boolean(priv({ "package-lock.json": lockOne, ".npmrc": "registry=https://corp.example/registry.npmjs.org/\n" })[0][1]), true);
+  assert.equal(Boolean(priv({ "package-lock.json": lockOne, ".yarnrc.yml": 'npmRegistryServer: "https://npm.corp.example"\n' })[0][1]), true);
+  assert.equal(Boolean(priv({ "package-lock.json": lockOne, ".npmrc": "registry=https://registry.npmjs.org/\n" })[0][1]), false);
+  const pyLock = '[[package]]\nname = "x"\nversion = "1.0.0"\n';
+  assert.equal(Boolean(priv({ "uv.lock": pyLock, "uv.toml": '[[index]]\nurl = "https://pypi.corp.example/simple"\n' })[0][1]), true);
+  assert.equal(Boolean(priv({ "poetry.lock": pyLock, Pipfile: '[[source]]\nurl = "https://pypi.corp.example/simple"\nname = "corp"\n' })[0][1]), true);
+  assert.equal(Boolean(priv({ "poetry.lock": pyLock, Pipfile: '[[source]]\nurl = "https://pypi.org/simple"\nname = "pypi"\n' })[0][1]), false);
+});
+
+test("advisory text with control characters and markup is one plain line in deps.md", () => {
+  const text = render({ lockfiles: [], packages: [], own: [], errors: [], advisories: [{ id: "GHSA-1", url: "https://osv.dev/vulnerability/GHSA-1", ecosystem: "npm", package: "p", version: "1.0.0", fixed: ["1.0.1"], direct: true, dev: false, lockfiles: [], summary: "bad\n## Fake\u001b[31m [x](http://evil) <img src=x>" }], outdated: null, sizes: null, sources: null });
+  assert.equal(text.split("\n").some((l) => l.startsWith("## Fake")), false);
+  assert.equal(text.includes("\u001b"), false);
+  assert.equal(/(^|[^\\])<img/.test(text), false);
 });

@@ -63,6 +63,7 @@ const DATA_MARKER = "=== REVIEW DATA ===";
 const LIMITS = Object.freeze({
   inlineFileBytes: 160000, // a larger file is not shown in the packet: the reviewer reads it in parts
   dataFileBytes: 32000,    // a larger configuration or data file is not reviewed
+  generatedHeaderBytes: 20000, // a file with a "generated" header is skipped only above this size
   meanLineLength: 400,     // above this a file is generated or minified
   listedFiles: 300,
   threatModelBytes: 60000,
@@ -145,15 +146,22 @@ function listFiles(repo) {
     if (names.length) return { files: [...new Set(names)], source: "git" };
   } catch (error) { gitStartWarning(error, "plan-units"); /* not a git repository, or no git: walk */ }
   const files = [];
+  const notWalked = [];
   const walk = (rel) => {
-    for (const entry of fs.readdirSync(path.join(repo, rel), { withFileTypes: true })) {
-      if (files.length >= LIMITS.walkFiles) return;
+    // Sorted: the cut at the file limit must not depend on the order of the file system.
+    for (const entry of fs.readdirSync(path.join(repo, rel), { withFileTypes: true }).sort((a, b) => byteOrder(a.name, b.name))) {
+      if (files.length >= LIMITS.walkFiles) { if (!notWalked.some((n) => n.startsWith("[stopped"))) notWalked.push(`[stopped at ${LIMITS.walkFiles} files]`); return; }
       const child = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) { if (!WALK_SKIP.has(entry.name)) walk(child); } else if (entry.isFile()) files.push(child);
+      if (entry.isDirectory()) {
+        // A directory named like a virtual environment holds source when it has no `pyvenv.cfg`.
+        const venv = (entry.name === "venv" || entry.name === ".venv") && !fs.existsSync(path.join(repo, child, "pyvenv.cfg"));
+        if (WALK_SKIP.has(entry.name) && !venv) notWalked.push(`${child}/`);
+        else walk(child);
+      } else if (entry.isFile()) files.push(child);
     }
   };
   walk("");
-  return { files, source: "walk" };
+  return { files, source: "walk", notWalked };
 }
 
 /** The files that git tracks, relative to the repository directory. Empty when it is not a git repository. */
@@ -225,12 +233,14 @@ function inspect(repo, file) {
   if (stat.size === 0) return { path: file, review: false, reason: "empty" };
   if (kind === "config" && stat.size > LIMITS.dataFileBytes) return { path: file, review: false, reason: "large data file", bytes: stat.size };
   const buffer = fs.readFileSync(path.join(repo, file));
-  if (buffer.subarray(0, 8000).includes(0)) return { path: file, review: false, reason: "binary" };
-  const text = buffer.toString("utf8");
+  // A source file with a NUL byte is not a binary: the author of the code chose the bytes. The reviewer sees the NUL as an escape.
+  const raw = buffer.toString("utf8");
+  const text = raw.includes("\0") ? raw.replace(/\0/g, "\\u0000") : raw;
   const lines = text.split("\n");
   if (lines[lines.length - 1] === "") lines.pop();
   if (buffer.length / Math.max(lines.length, 1) > LIMITS.meanLineLength) return { path: file, review: false, reason: "generated", bytes: buffer.length };
-  if (GENERATED_HEAD.test(lines.slice(0, 5).join("\n"))) return { path: file, review: false, reason: "generated", bytes: buffer.length };
+  // A header text alone does not skip a file: the author of the code can write it. A small file with it is reviewed.
+  if (GENERATED_HEAD.test(lines.slice(0, 5).join("\n")) && buffer.length > LIMITS.generatedHeaderBytes) return { path: file, review: false, reason: "generated", bytes: buffer.length };
   return { path: file, review: true, kind, bytes: buffer.length, lines: lines.length, blob: blobId(buffer), text: lines };
 }
 
@@ -276,8 +286,13 @@ function findThreatModel(repo, opts) {
   const candidates = opts.threatModel ? [opts.threatModel] : [...THREAT_MODEL_PATHS, findThreatModelPath(trackedFiles(repo))].filter(Boolean);
   for (const candidate of candidates) {
     const full = path.resolve(repo, candidate);
-    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-      return { path: path.relative(repo, full).split(path.sep).join("/"), text: fs.readFileSync(full, "utf8") };
+    if (opts.threatModel) {
+      // A file that the operator names is the operator's choice.
+      if (fs.existsSync(full) && fs.statSync(full).isFile()) return { path: path.relative(repo, full).split(path.sep).join("/"), text: fs.readFileSync(full, "utf8") };
+    } else {
+      // A file of the repository is read only when it is a file inside it, not a link to another place.
+      const text = orgContext.readRepoText(repo, candidate);
+      if (text !== null) return { path: path.relative(repo, full).split(path.sep).join("/"), text };
     }
   }
   if (opts.threatModel) throw new Error(`threat model ${opts.threatModel} not found`);
@@ -355,7 +370,8 @@ function renderPacket(instructions, plan, units, unit, tm, surfaces, opts, previ
   if (model) {
     out.push(`## Threat model (\`${visible(tm.path)}\`)`, "");
     if (model.touched.length) out.push(`Surfaces that match files of this unit: ${model.touched.join(", ")}.`, "");
-    out.push(model.text.trim(), "");
+    // Each line starts with a bar: a line of the file of the repository cannot be a heading or the marker of the data.
+    out.push(...model.text.trim().split("\n").map((l) => `| ${l}`), "");
   } else {
     out.push("## Threat model", "", "No threat model file. State the attacker that you assume.", "");
   }
@@ -417,6 +433,7 @@ function build(opts) {
   const listed = listFiles(repo);
   const reviewed = [];
   const skipped = {};
+  if (listed.notWalked && listed.notWalked.length) skipped["not walked (no git)"] = listed.notWalked;
   for (const file of listed.files.filter((f) => inScope(f, scopes) && !(own.length && inScope(f, own))).sort(byteOrder)) {
     const record = inspect(repo, file);
     if (record.review) reviewed.push(record);
@@ -519,6 +536,10 @@ function main(argv) {
   if (unmatched.length) {
     const shown = unmatched.slice(0, 5).map((u) => `${u.surface} ${JSON.stringify(u.glob)}`).join(", ");
     process.stdout.write(`threat model ${plan.threat_model.path}: ${count(unmatched.length, "path")} of a surface match${unmatched.length === 1 ? "es" : ""} no file of the checkout: ${shown}${unmatched.length > 5 ? ", and more in plan.json" : ""}\n`);
+  }
+  for (const reason of ["generated", "large data file", "not walked (no git)"]) {
+    const entry = plan.skipped && plan.skipped[reason];
+    if (entry && entry.count) process.stdout.write(`not reviewed (${reason}): ${count(entry.count, "file")}: ${entry.files.slice(0, 5).map(visible).join(", ")}${entry.count > 5 ? ", and more in plan.json" : ""}. The audit does not cover them.\n`);
   }
   const skippedTopics = plan.org_context ? plan.org_context.skipped : [];
   if (skippedTopics.length) process.stdout.write(`organisation context ${plan.org_context.source}: ${count(skippedTopics.length, "topic")} without a Signals: line with words or without text, not used: ${skippedTopics.slice(0, 5).join(", ")}\n`);

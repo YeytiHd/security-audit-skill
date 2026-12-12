@@ -666,8 +666,12 @@ function packetCoverage(meta) {
     const ranges = lines !== null && Array.isArray(f.missing) ? f.missing.filter(isRange) : [];
     files.push({ path: f.path.slice(0, 400), lines, ranges: ranges.slice(0, LIMITS.coverageRanges), ranges_total: ranges.length });
   }
+  // Files that the builder could not show at all (a NUL byte, a size limit, untracked files over the limit).
+  const unreviewed = meta.coverage && Array.isArray(meta.coverage.unreviewed) ? meta.coverage.unreviewed.filter((v) => typeof v === "string") : [];
+  for (const path of unreviewed) files.push({ path: path.slice(0, 400), lines: null, ranges: [], ranges_total: 0 });
+  const total = meta.coverage && isCount(meta.coverage.unreviewed_total) ? meta.coverage.unreviewed_total : unreviewed.length;
   return {
-    complete: files.length === 0 && !declared, missing_files: files.length,
+    complete: files.length === 0 && !declared, missing_files: files.length + Math.max(0, total - unreviewed.length),
     missing_lines: files.reduce((n, f) => n + (f.lines || 0), 0), files: files.slice(0, LIMITS.coverageFiles),
   };
 }
@@ -724,7 +728,12 @@ function renderMarkdown(result, meta, opts) {
     if (!tm.path) notes.push("The repository has no threat model file. The reviewer inferred the attackers from the code. A threat model makes this review more accurate.");
     else if (tm.source === "head") notes.push(`The threat model ${code(tm.path)} is new in this change. A person must review it.`);
     else if (tm.changed_in_diff) notes.push(`This change edits the threat model ${code(tm.path)}. The review used the version from the base. A person must review the edit.`);
-    for (const warning of (meta.warnings || []).slice(0, 5)) if (!/threat model/.test(warning)) notes.push(md(cleanText(warning, 300)));
+    // The warnings that ask a person to review an edit of a rule come first, and a cut says how many it left out.
+    const shown = (meta.warnings || []).filter((w) => typeof w === "string" && !/threat model/.test(w));
+    const policy = (w) => /human review|org context|skill|not reviewed/.test(w);
+    const ordered = [...shown.filter(policy), ...shown.filter((w) => !policy(w))];
+    for (const warning of ordered.slice(0, 8)) notes.push(md(cleanText(warning, 300)));
+    if (ordered.length > 8) notes.push(`${ordered.length - 8} more warnings are not shown. Read them in the meta file of the packet builder.`);
   }
   if (result.not_reviewed.length > 0) notes.push(`Not reviewed: ${result.not_reviewed.slice(0, 10).map(md).join("; ")}`);
   const hidden = (result.hidden || []).length;

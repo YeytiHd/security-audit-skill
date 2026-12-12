@@ -32,6 +32,7 @@ const planner = require("./unit-review/plan-units.cjs");
 const crossUnit = require("./unit-review/cross-unit.cjs");
 const scanDeps = require("./deps/scan-deps.cjs");
 const parsers = require("./deps/parsers.cjs");
+const { visible } = require("./diff-review/build-packet.cjs");
 
 // The estimates, calibrated on 11 full audits of 4 to 183 units (2026-11, effort medium, delegate/run-agents.cjs, 4
 // agents at a time and one at 6, on a shared host). The earlier estimate was low by a factor of 1.1 to 2.0 in agents
@@ -65,9 +66,9 @@ const ROUTE_WORDS = /\b(?:router|app|r|mux|e|api|group|srv|server)\.(?:get|post|
 // Router and proxy configuration files: a service whose routes are in such a file has few route registrations in code.
 const ROUTER_CONFIG = /(^|\/)(Caddyfile[^/]*|[^/]*\.caddyfile|[^/]*caddy[^/]*\.(json|ya?ml)|nginx[^/]*\.conf|[^/]*\.nginx|conf\.d\/[^/]+\.conf|sites-(available|enabled)\/[^/]+|envoy[^/]*\.ya?ml|[^/]*ingress[^/]*\.ya?ml|[^/]*(gateway|routes?|proxy|traefik|kong|haproxy)[^/]*\.(json|ya?ml|toml|cfg))$/i;
 // A JSON or YAML file with a routes or match key is a router configuration too.
-const ROUTES_KEY = /^\s*-?\s*"?(routes|match|http_routes|virtual_hosts)"?\s*:/m;
+const ROUTES_KEY = /^[ \t]*(?:-[ \t]*)?"?(routes|match|http_routes|virtual_hosts)"?\s*:/m;
 // One route of a router configuration: a path matcher key (JSON or YAML), an nginx location block, a Caddyfile route or handle block.
-const CONFIG_ROUTE_WORDS = /"(?:path|path_regexp|prefix|path_prefix|safe_regex)"\s*:|^\s*-?\s*(?:path|path_regexp|prefix|path_prefix|pathPrefix|safe_regex)\s*:|^\s*location\s+[^{\n]*\{|^\s*(?:route|handle|handle_path)\b[^\n]*\{/gim;
+const CONFIG_ROUTE_WORDS = /"(?:path|path_regexp|prefix|path_prefix|safe_regex)"\s*:|^[ \t]*(?:-[ \t]*)?(?:path|path_regexp|prefix|path_prefix|pathPrefix|safe_regex)[ \t]*:|^[ \t]*location[ \t]+[^{\n]*\{|^[ \t]*(?:route|handle|handle_path)\b[^\n]*\{/gim;
 // The entry-point pass runs from this many routes, or from this many routes in router configuration.
 const ENTRY_ROUTES = 20;
 const ENTRY_CONFIG_ROUTES = 5;
@@ -108,8 +109,12 @@ function execution(repo) {
   if (has("go.mod")) { const ok = has("vendor"); notes.push(`go.mod: vendor/ ${ok ? "present" : "absent (needs the module cache)"}`); possible = possible === false ? false : ok || null; }
   if (has("Cargo.toml")) { const ok = has("vendor") || has("target"); notes.push(`Cargo.toml: ${ok ? "vendor/ or target/ present" : "no vendor/ (needs the cargo cache)"}`); possible = possible === false ? false : ok || null; }
   if (has("pyproject.toml") || has("requirements.txt")) { const ok = has(".venv") || has("venv"); notes.push(`Python: ${ok ? "a virtualenv is present" : "no virtualenv"}`); possible = possible === false ? false : ok || null; }
-  const modules = git(repo, ["config", "--file", ".gitmodules", "--get-regexp", "path"]).split("\n").filter(Boolean).map((l) => l.split(" ")[1]);
-  const empty = modules.filter((m) => !fs.existsSync(path.join(repo, m)) || fs.readdirSync(path.join(repo, m)).length === 0);
+  // The paths of .gitmodules come from the repository: only a path inside it counts, and a path that cannot be read is empty.
+  const root = path.resolve(repo);
+  const modules = git(repo, ["config", "--file", ".gitmodules", "--get-regexp", "path"]).split("\n").filter(Boolean).map((l) => l.split(" ")[1])
+    .filter((m) => typeof m === "string" && m && !path.relative(root, path.resolve(root, m)).split(path.sep).includes("..") && !path.isAbsolute(m));
+  const isEmpty = (m) => { try { return fs.readdirSync(path.join(repo, m)).length === 0; } catch { return true; } };
+  const empty = modules.filter(isEmpty).map(visible);
   if (empty.length) { notes.push(`submodules not checked out: ${empty.join(", ")}`); possible = false; }
   return { possible, notes, emptySubmodules: empty };
 }
@@ -123,12 +128,13 @@ function configRoutes(repo, tracked) {
     const named = ROUTER_CONFIG.test(file);
     if (!named && !/\.(json|ya?ml)$/i.test(file)) continue;
     let text;
-    try { if (fs.statSync(path.join(repo, file)).size > 400000) continue; text = fs.readFileSync(path.join(repo, file), "utf8"); } catch { continue; }
+    // A link or a device that git tracks is not read: lstat, and a regular file only.
+    try { const stat = fs.lstatSync(path.join(repo, file)); if (!stat.isFile() || stat.size > 200000) continue; text = fs.readFileSync(path.join(repo, file), "utf8"); } catch { continue; }
     if (!named && !ROUTES_KEY.test(text)) continue;
     const n = (text.match(CONFIG_ROUTE_WORDS) || []).length;
     if (!n) continue;
     routes += n;
-    files.push(file);
+    files.push(visible(file));
   }
   return { routes, files };
 }
@@ -321,7 +327,8 @@ function render(a) {
   if (a.warnings.length) { lines.push("", "Warnings:"); for (const w of a.warnings) lines.push(`  - ${w}`); }
   lines.push("", "Ask the user:");
   for (const q of a.questions) lines.push(`  - ${q}`);
-  return `${lines.join("\n")}\n`;
+  // Names from the repository (lockfiles, submodules, files) can carry control characters: no line may draw its own text.
+  return `${lines.map(visible).join("\n")}\n`;
 }
 
 function main(argv) {

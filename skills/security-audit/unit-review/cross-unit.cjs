@@ -348,8 +348,10 @@ function statedInvariants(repo) {
     if (byKind[doc.kind].length >= INVARIANTS.statements) continue;
     let text;
     try {
-      if (fs.statSync(path.join(repo, doc.file)).size > INVARIANTS.fileBytes) continue;
-      text = fs.readFileSync(path.join(repo, doc.file), "utf8");
+      // A link is not followed: the documents are files of the repository, and a link could name any file of the operator.
+      if (fs.lstatSync(path.join(repo, doc.file)).size > INVARIANTS.fileBytes) continue;
+      text = orgContext.readRepoText(repo, doc.file);
+      if (text === null) continue;
     } catch { continue; }
     // A block is a paragraph, a bullet with its continuation lines, or a table row; a statement is one sentence of it.
     const blocks = [];
@@ -446,7 +448,8 @@ function itemBlocks(records) {
   const out = [fence];
   const field = (key, value) => {
     if (value === undefined || value === null || value === "") return;
-    if (typeof value === "object") { for (const [k, v] of Object.entries(value)) field(`${key}.${k}`, v); return; }
+    // A key comes from the reply of an agent: it is one short plain word, not a line of its own.
+    if (typeof value === "object") { for (const [k, v] of Object.entries(value)) field(`${key}.${gate.cleanText(k, 60).replace(/[^A-Za-z0-9_.-]+/g, "_")}`, v); return; }
     const [first, ...rest] = wrap(gate.cleanText(value, 8000));
     out.push(`${key}: ${first}`, ...rest.map((l) => `  ${l}`));
   };
@@ -471,8 +474,10 @@ function sourceDirs(contexts, ecosystem, name, versions) {
   const out = [];
   for (const dir of contexts) {
     for (const v of versions) {
-      const d = path.resolve(dir, `${ecosystem}-${String(name).replace(/[^A-Za-z0-9._-]+/g, "_")}-${v}`);
-      if (!fs.existsSync(d)) continue;
+      // The version and the name come from a lockfile of the audited repository: no path may leave the directory.
+      if (parsers.unsafePackage({ name, version: v })) continue;
+      const d = path.resolve(dir, parsers.unpackDirName(ecosystem, name, v));
+      if (path.relative(path.resolve(dir), d).split(path.sep).includes("..") || !fs.existsSync(d)) continue;
       let entries = [];
       try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { /* unreadable */ }
       out.push(entries.length === 1 && entries[0].isDirectory() ? path.join(d, entries[0].name) : d);
@@ -915,10 +920,11 @@ function depSourceCommands(plan, depsFile, deps, repo) {
 function depSourceLines(plan, commands) {
   if (!plan.named.length) return [];
   const sizeOf = (e) => (typeof e.bytes === "number" ? (e.bytes >= 1048576 ? `${(e.bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(e.bytes / 1024))} KB`) : "size unknown");
+  const clean = (v) => gate.cleanText(v, 80);
   const lines = [`cross-unit: dependency sources: ${plan.items} unresolved item${plan.items === 1 ? "" : "s"} name${plan.items === 1 ? "s" : ""} ${plan.named.length} locked package${plan.named.length === 1 ? "" : "s"} (${plan.private} private, ${plan.not_critical} not on a critical route).`];
   if (!plan.recommended.length) return [...lines, "cross-unit: dependency sources: no package is recommended: none is public and on a critical route (authentication, authorization, or the data of another principal)."];
   lines.push(`cross-unit: dependency sources: fetching is optional. Recommended for round 2 (on a critical route), at most ${DEP_SOURCES.packages}:`);
-  for (const e of plan.recommended) lines.push(`  - ${e.ecosystem} ${e.package}@${e.versions.join(", ")} (${sizeOf(e)}): would decide ${e.critical.join(", ")}${e.items.length > e.critical.length ? `; also named by ${e.items.filter((id) => !e.critical.includes(id)).join(", ")}` : ""}`);
+  for (const e of plan.recommended) lines.push(`  - ${clean(e.ecosystem)} ${clean(e.package)}@${e.versions.map(clean).join(", ")} (${sizeOf(e)}): would decide ${e.critical.join(", ")}${e.items.length > e.critical.length ? `; also named by ${e.items.filter((id) => !e.critical.includes(id)).join(", ")}` : ""}`);
   lines.push("cross-unit: dependency sources: ask the user to approve the fetch, with the sizes. The sizes (asks the registry, downloads nothing):", `  ${commands.sizes}`,
     "cross-unit: dependency sources: the fetch (registry archives, no install script), after approval; then round 2 with --context:", `  ${commands.fetch}`, `  --context ${shellWord(commands.sources)}`);
   return lines;

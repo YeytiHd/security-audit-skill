@@ -86,6 +86,10 @@ const SKIP_RULES = [
   ["binary", /\.(png|jpe?g|gif|webp|ico|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp[34]|mov|avi|wav|ogg|zip|gz|tgz|bz2|xz|7z|jar|war|class|so|dylib|dll|exe|bin|wasm|pyc|o|a|keystore|jks)$/i],
   ["translation", /\.(po|pot|xlf|xliff|resx)$/i],
 ];
+// A path that holds source or a script. A file of such a path that is not shown to the reviewer is named in the meta
+// file: the change author chooses the path and the content, and the review must not lose them without a sign.
+const CODE_LIKE = /\.(jsx?|[cm]js|tsx?|py|rb|php|go|java|kts?|scala|rs|c|h|cc|cpp|hpp|cs|swift|sh|bash|zsh|ps1|bat|cmd|pl|lua|ex|exs|dart|sql|tf|ya?ml|toml|json|gradle|groovy|vue|svelte)$|(^|\/)(Dockerfile[^/]*|Makefile|Jenkinsfile|Gemfile|Rakefile)$/i;
+
 // Test and document paths. The directory names ignore case. The file-name suffixes do not: `FooTest.java`
 // is a test, and `Contest.java`, `Audit.kt`, and `edit.php` are source files.
 const TEST_DIR = /(^|\/)(tests?|__tests__|testing|testdata|test-data|fixtures|e2e|integration-tests?|test-fixtures|testsuite|src\/test)(\/|$)/i;
@@ -412,7 +416,7 @@ function parseThreatModel(text) {
       continue;
     }
     closeList();
-    const paths = current && /^\s*[-*]?\s*\**paths\**\s*:\s*(.*)$/i.exec(line);
+    const paths = current && /^[ \t]*[-*]?[ \t]*\**paths\**[ \t]*:[ \t]*(.*)$/i.exec(line.slice(0, 4000));
     if (paths) { list = paths[1]; current.pathLines.push(i); }
   }
   closeList();
@@ -612,11 +616,13 @@ function build(opts) {
   // The change under review controls its own .gitattributes: `-diff` (or `binary`) makes git print "Binary files
   // differ" for a source file, and the file would drop out of the review without a word. A file that the path rules
   // do not skip is diffed again as text. Only a file with a NUL byte stays binary.
+  const droppedUntracked = [];
   const files = parseDiff(diffText).map((file) => {
     if (!file.binary || classify({ path: file.path, binary: false }).role === "skip") return file;
-    const again = git([...diffArgs, "--text", ...range, "--", ...new Set([file.oldPath, file.path].filter(Boolean))], { allowFail: true });
+    // Literal pathspecs: a file name that starts with ":" is a name, not a pathspec magic.
+    const again = git(["--literal-pathspecs", ...diffArgs, "--text", ...range, "--", ...new Set([file.oldPath, file.path].filter(Boolean))], { allowFail: true });
     const text = again === null || again.includes("\0") ? null : parseDiff(again).find((f) => f.path === file.path && !f.binary);
-    if (!text) return file;
+    if (!text) return file; // still binary: the check for unreviewed source files below names it
     warnings.push(`${file.path}: git printed "Binary files differ" (a gitattributes rule such as -diff or binary); the file is reviewed as text`);
     return text;
   });
@@ -625,6 +631,7 @@ function build(opts) {
     const untracked = git(["ls-files", "--others", "--exclude-standard", "--full-name", "-z", ":/"]).split("\0").filter(Boolean);
     if (untracked.length > LIMITS.untrackedFiles) {
       warnings.push(`the working tree has ${untracked.length} untracked files; the first ${LIMITS.untrackedFiles} are in the change`);
+      droppedUntracked.push(...untracked.slice(LIMITS.untrackedFiles));
     }
     const added = untracked.slice(0, LIMITS.untrackedFiles).map((rel) => untrackedFile(top, rel)).filter(Boolean);
     if (added.length > 0) { files.push(...added); files.sort(byteOrder); }
@@ -643,6 +650,16 @@ function build(opts) {
       && (classify({ path: file.oldPath, binary: file.binary }).role !== "review" || (ALWAYS_REVIEW.test(file.path) && !ALWAYS_REVIEW.test(file.oldPath)));
   }
   const review = files.filter((f) => f.role === "review" && (f.hunks.length > 0 || f.modeChange || f.promoted));
+  // Files of a source path whose content the reviewer cannot read (NUL byte, too large) are not reviewed. A path rule
+  // (vendored, generated) that hides source is named in a warning. Neither is silent.
+  const unreviewed = files.filter((f) => f.role === "skip" && f.reason === "binary" && f.status !== "deleted"
+    && classify({ path: f.path, binary: false }).role !== "skip" && (CODE_LIKE.test(f.path) || ALWAYS_REVIEW.test(f.path))).map((f) => f.path);
+  for (const path of unreviewed.slice(0, 5)) warnings.push(`${visible(path)}: the content cannot be shown to the reviewer (a NUL byte or a size above the limit); this file is not reviewed`);
+  if (unreviewed.length > 5) warnings.push(`${unreviewed.length - 5} more files of source paths are not reviewed because their content cannot be shown`);
+  const hiddenCode = files.filter((f) => f.role === "skip" && (f.reason === "vendored" || f.reason === "generated") && f.status !== "deleted" && CODE_LIKE.test(f.path)).map((f) => f.path);
+  if (hiddenCode.length > 0) {
+    warnings.push(`${hiddenCode.length} changed file${hiddenCode.length === 1 ? "" : "s"} of source paths are not shown to the reviewer because the path looks vendored or generated: ${hiddenCode.slice(0, 5).map(visible).join(", ")}${hiddenCode.length > 5 ? ", ..." : ""}`);
+  }
 
   // Threat model: read from the base so that the change under review cannot rewrite its own rules.
   const tm = { path: null, source: "none", sha256: null, changedInDiff: false, structured: false, text: null };
@@ -659,9 +676,14 @@ function build(opts) {
       candidate = findThreatModelPath(paths);
       if (!candidate) return null;
     }
-    const text = rev === null
-      ? (fs.existsSync(path.join(top, candidate)) ? fs.readFileSync(path.join(top, candidate), "utf8") : null)
-      : git(["show", `${rev}:${candidate}`], { allowFail: true });
+    // A link in the working tree is never followed: it could name a file outside the checkout, such as a key.
+    const readFile = (rel) => {
+      try {
+        const full = path.join(top, rel);
+        return fs.lstatSync(full).isFile() ? fs.readFileSync(full, "utf8") : null;
+      } catch (_) { return null; }
+    };
+    const text = rev === null ? readFile(candidate) : git(["show", `${rev}:${candidate}`], { allowFail: true });
     return text === null ? null : { path: candidate, text };
   };
   const atBase = tmAt(from);
@@ -673,9 +695,18 @@ function build(opts) {
       warnings.push(`the threat model ${atHead.path} is new in this change; it was written by the change author and needs human review`);
     }
   }
+  // The base has a threat model, but the change adds one that the tools rank higher (a path earlier in the list or a
+  // less deep one): a later review would use it. A person must read it.
+  if (atBase && !opts.threatModel) {
+    const atHead = tmAt(worktree ? null : headSha);
+    if (atHead && atHead.path !== atBase.path) {
+      tm.changedInDiff = true;
+      warnings.push(`this change adds a threat model at ${visible(atHead.path)} that ranks above the one in use (${visible(atBase.path)}); the review uses the version from the base and the new file needs human review`);
+    }
+  }
   if (tm.text !== null) {
     tm.sha256 = crypto.createHash("sha256").update(tm.text).digest("hex");
-    tm.changedInDiff = files.some((f) => f.path === tm.path || f.oldPath === tm.path);
+    tm.changedInDiff = tm.changedInDiff || files.some((f) => f.path === tm.path || f.oldPath === tm.path);
     if (tm.changedInDiff && tm.source === "base") {
       warnings.push(`this change edits the threat model ${tm.path}; the review uses the version from the base and the edit needs human review`);
     }
@@ -743,7 +774,9 @@ function build(opts) {
     remaining -= rendered.bytes;
   }
   const short = review.filter((f) => f.missingLines > 0);
-  const coverage = { complete: short.length === 0, missing_files: short.length, missing_lines: short.reduce((n, f) => n + f.missingLines, 0) };
+  const notRead = [...unreviewed, ...droppedUntracked];
+  const coverage = { complete: short.length === 0 && notRead.length === 0, missing_files: short.length + notRead.length, missing_lines: short.reduce((n, f) => n + f.missingLines, 0) };
+  if (notRead.length > 0) Object.assign(coverage, { unreviewed: notRead.slice(0, 50), unreviewed_total: notRead.length });
 
   const meta = {
     packet_version: PACKET_VERSION,
@@ -859,7 +892,7 @@ function build(opts) {
     out.push("\n## Known findings\n");
     out.push(`An earlier audit${baseline.commit ? ` (commit ${baseline.commit.slice(0, 12)})` : ""} found these defects in the files of this change. They were in the code before the change. A line number is from the audit and can be different at head.\n`);
     for (const k of baseline.known) {
-      out.push(`- ${k.id} ${k.file}${k.line ? `:${k.line}` : ""} [${k.severity}] ${k.category}: ${k.title}${k.missing_control ? ` Missing control: ${k.missing_control}` : ""}`);
+      out.push(`- ${k.id} ${visible(String(k.file))}${k.line ? `:${k.line}` : ""} [${k.severity}] ${k.category}: ${k.title}${k.missing_control ? ` Missing control: ${k.missing_control}` : ""}`);
     }
     if (baseline.inChange > baseline.known.length) out.push(`- [${baseline.inChange - baseline.known.length} more entries of lower severity are not shown]`);
   }
@@ -920,7 +953,7 @@ function main(argv) {
     }
     const { meta, packet } = build(opts);
     if (opts.meta) writeFile("--meta", opts.meta, `${JSON.stringify(meta, null, 2)}\n`);
-    for (const warning of meta.warnings) process.stderr.write(`warning: ${warning}\n`);
+    for (const warning of meta.warnings) process.stderr.write(`warning: ${visible(String(warning))}\n`);
     if (packet === null) {
       process.stderr.write("nothing to review: the change has no reviewable files\n");
       return EXIT_NOTHING_TO_REVIEW;
