@@ -4,7 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const test = require("node:test");
-const { EXIT, archiveUrl, bunLock, collect, composerLock, gemfileLock, goMod, gradleLock, latest, mixLock, nugetLock, packageResolved, parseArgs, pnpmLock, pomXml, pubspecLock, render, requirements, run,
+const { EXIT, archiveUrl, bunLock, collect, fetchSources, unsafePackage, composerLock, gemfileLock, goMod, gradleLock, latest, mixLock, nugetLock, packageResolved, parseArgs, pnpmLock, pomXml, pubspecLock, render, requirements, run,
   tomlPackages, yarnLock } = require("./scan-deps.cjs");
 
 function repoWith(files) {
@@ -365,4 +365,26 @@ test("a blocked network is named as a warning and an error, not read as no advis
   } finally { process.stderr.write = write; }
   assert.equal(written.length, 1);
   assert.match(written[0], /^advise: WARNING: git could not start \(EPERM spawnSync git\): the harness sandbox can block it\./);
+});
+
+test("a version or name of a lockfile that is not plain cannot take the unpack directory out of its place", async () => {
+  for (const [name, version] of [["foo", "1.0.0/../../../ESCAPED"], ["foo", "../x"], ["foo", "1\\..\\x"], ["../foo", "1.0.0"], ["@s/../..", "1.0.0"], ["foo", ""]]) {
+    assert.equal(unsafePackage({ name, version }), true, `${name}@${version}`);
+  }
+  for (const [name, version] of [["foo", "1.0.0"], ["@s/a", "1.2.3-beta.1+b5"], ["github.com/a/b", "v0.0.0-20200101000000-abcdef123456"], ["g.x:a", "1.0-SNAPSHOT"]]) {
+    assert.equal(unsafePackage({ name, version }), false, `${name}@${version}`);
+  }
+  assert.equal(await archiveUrl(async () => { throw new Error("no request"); }, { ecosystem: "npm", name: "foo", version: "1/../../x" }), null);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "scan-deps-unpack-"));
+  const dir = path.join(root, "work", "src");
+  fs.mkdirSync(dir, { recursive: true });
+  let requests = 0;
+  const result = await fetchSources(async () => { requests += 1; throw new Error("no request"); }, [{ ecosystem: "npm", package: "foo", version: "1.0.0/../../../ESCAPED" }], dir);
+  assert.equal(requests, 0);
+  assert.deepEqual(result.done, []);
+  assert.match(result.failed[0], /not a plain package version/);
+  assert.deepEqual(fs.readdirSync(root), ["work"]);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  fs.rmSync(root, { recursive: true, force: true });
 });

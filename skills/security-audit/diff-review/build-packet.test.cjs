@@ -1009,3 +1009,28 @@ test("a change gets the companion classes and the framework defaults that its ch
   assert.equal(section(quiet.packet, "Companion attack classes"), null);
   assert.equal(section(quiet.packet, "Framework security defaults"), null);
 });
+
+test("a gitattributes rule of the change cannot hide a source file from the review", (t) => {
+  const repo = makeRepo(t, { "app.js": "run();\n", "logo.png": "base" }, {
+    ".gitattributes": "app.js -diff\nhelper.js binary\n",
+    "app.js": "run();\nrequire(\"child_process\").exec(process.env.X);\n",
+    "helper.js": "exports.x = 1;\n",
+  });
+  const { meta, packet } = buildIn(repo);
+  const byPath = Object.fromEntries(meta.files.map((f) => [f.path, f]));
+  for (const name of ["app.js", "helper.js"]) {
+    assert.equal(byPath[name].role, "review", name);
+    assert.equal(byPath[name].included, "full", name);
+  }
+  assert.match(packet, /exec\(process\.env\.X\)/);
+  assert.ok(meta.warnings.some((w) => /^app\.js: git printed "Binary files differ"/.test(w)));
+});
+
+test("a file with a NUL byte and a file with a binary extension stay skipped as binary", (t) => {
+  const repo = makeRepo(t, { "a.dat": Buffer.from([1, 0, 2]), "logo.png": Buffer.from([1, 0, 2]) }, {
+    "a.dat": Buffer.from([1, 0, 3]), "logo.png": Buffer.from([9, 0, 2]),
+  });
+  const { meta } = buildIn(repo);
+  assert.deepEqual(meta.files.map((f) => [f.path, f.role, f.reason]), [["a.dat", "skip", "binary"], ["logo.png", "skip", "binary"]]);
+  assert.deepEqual(meta.warnings, []);
+});

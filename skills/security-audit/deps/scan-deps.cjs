@@ -667,8 +667,14 @@ async function outdated(fetch, packages) {
   return { list: out, failed };
 }
 
+// The name and the version come from a lockfile of the audited repository: they name a directory and go into a URL.
+// A version has no path separator, and no name segment is `..`.
+const SAFE_VERSION = /^[A-Za-z0-9][A-Za-z0-9._+~-]*$/;
+const unsafePackage = (p) => !SAFE_VERSION.test(String(p.version)) || String(p.name).split(/[/\\:]/).some((part) => part === ".." || part === ".");
+
 /** The registry archive of one package version, or null for an ecosystem that has none here. */
 async function archiveUrl(fetch, p) {
+  if (unsafePackage(p)) return null;
   if (p.ecosystem === "npm") return { url: `https://registry.npmjs.org/${p.name}/-/${p.name.split("/").pop()}-${p.version}.tgz`, kind: "tgz" };
   if (p.ecosystem === "go" && p.name !== "stdlib") return { url: `https://proxy.golang.org/${goEscape(p.name)}/@v/${p.version}.zip`, kind: "zip" };
   if (p.ecosystem === "cargo") return { url: `https://static.crates.io/crates/${p.name}/${p.name}-${p.version}.crate`, kind: "tgz" };
@@ -700,6 +706,9 @@ async function fetchSources(fetch, list, dir) {
   for (const a of unique) {
     const name = `${a.ecosystem}-${a.package.replace(/[^A-Za-z0-9._-]+/g, "_")}-${a.version}`;
     const target = path.join(dir, name);
+    if (unsafePackage({ name: a.package, version: a.version }) || path.relative(path.resolve(dir), path.resolve(target)).split(path.sep).includes("..")) {
+      failed.push(`${name}: not fetched, the name or version of the lockfile is not a plain package version`); continue;
+    }
     if (fs.existsSync(target)) { done.push(name); continue; }
     try {
       const where = await archiveUrl(fetch, { ecosystem: a.ecosystem, name: a.package, version: a.version });
@@ -842,5 +851,5 @@ async function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { EXIT, archiveSizes, archiveUrl, bunLock, collect, composerLock, gemfileLock, goMod, gradleLock, isPrivate, jsonc, latest, mixLock, npmLock, nugetLock, packageResolved, parseArgs,
+module.exports = { EXIT, archiveSizes, fetchSources, unsafePackage, archiveUrl, bunLock, collect, composerLock, gemfileLock, goMod, gradleLock, isPrivate, jsonc, latest, mixLock, npmLock, nugetLock, packageResolved, parseArgs,
   pnpmLock, pomXml, pubspecLock, render, requirements, run, sizeText, tomlPackages, yarnLock };

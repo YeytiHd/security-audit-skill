@@ -607,8 +607,19 @@ function build(opts) {
     else warnings.push("no merge base found (shallow clone?); the diff is base..head and can include changes from the target branch");
   }
   const range = worktree ? [from] : [from, headSha];
-  const diffText = git(["diff", "--no-ext-diff", "--no-textconv", "-M", `-U${opts.context}`, ...range, "--"]);
-  const files = parseDiff(diffText);
+  const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "-M", `-U${opts.context}`];
+  const diffText = git([...diffArgs, ...range, "--"]);
+  // The change under review controls its own .gitattributes: `-diff` (or `binary`) makes git print "Binary files
+  // differ" for a source file, and the file would drop out of the review without a word. A file that the path rules
+  // do not skip is diffed again as text. Only a file with a NUL byte stays binary.
+  const files = parseDiff(diffText).map((file) => {
+    if (!file.binary || classify({ path: file.path, binary: false }).role === "skip") return file;
+    const again = git([...diffArgs, "--text", ...range, "--", ...new Set([file.oldPath, file.path].filter(Boolean))], { allowFail: true });
+    const text = again === null || again.includes("\0") ? null : parseDiff(again).find((f) => f.path === file.path && !f.binary);
+    if (!text) return file;
+    warnings.push(`${file.path}: git printed "Binary files differ" (a gitattributes rule such as -diff or binary); the file is reviewed as text`);
+    return text;
+  });
   if (worktree) {
     // `git diff <base>` does not list a new file that is not staged.
     const untracked = git(["ls-files", "--others", "--exclude-standard", "--full-name", "-z", ":/"]).split("\0").filter(Boolean);
